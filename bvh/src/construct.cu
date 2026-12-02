@@ -1,4 +1,5 @@
 #include <construct.cuh>
+#include <cuda/atomic>
 #include <cmath>
 #include <stdio.h>
 
@@ -239,7 +240,10 @@ void construct_bvh(
                          while(parent != -1) // means idx == 0
                          {
                              atomicAdd(nodes + parent * 5 + 4, num);
-                             const int old = atomicCAS(flags + parent, 0, 1);
+                             // Publish the child box before signaling its arrival.
+                             // The second arrival acquires both child results.
+                             cuda::atomic_ref<int, cuda::thread_scope_device> arrivals(flags[parent]);
+                             const int old = arrivals.fetch_add(1, cuda::memory_order_acq_rel);
                              if(old == 0)
                              {
                                  // this is the first thread entered here.

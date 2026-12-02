@@ -14,7 +14,7 @@ from scene.gaussian_model import sample_incident_rays
 
 
 FROZEN_FIELDS = ("_xyz", "_rotation", "_scaling", "_normal", "_opacity", "_shs_dc", "_shs_rest")
-SCHEMA = "r3dg_visibility_v1"
+SCHEMA = "r3dg_visibility_v2"
 
 
 def frozen_digest(model):

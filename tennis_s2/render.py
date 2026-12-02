@@ -17,7 +17,7 @@ from .data import render_camera
 from .fit import Pipeline, STAGE_STEPS, hemisphere_for
 from .lighting import Sky, prepare_sun
 from .run_state import Measurement, digest, make_env, publish_json, read_checkpoint, restore_model
-from .visibility import TraceScene, VisibilityCache, populate
+from .visibility import TraceScene, VisibilityCache, cache_key, populate
 
 
 def render_params(hemisphere, chunk, env, **extra):
@@ -54,6 +54,8 @@ def render_scene(args, payload, gpu):
         raise ValueError("Render requires the matching material checkpoint")
     model = restore_model(state)
     identity = hemisphere_for(model, payload, state["frozen_sha256"])
+    if state["identity"]["hemisphere_key"] != cache_key(identity):
+        raise ValueError("Material checkpoint and the active visibility cache schema differ")
     frozen = state["frozen_sha256"]
     env = make_env(None, state)
     del state
