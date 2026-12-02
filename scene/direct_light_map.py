@@ -3,7 +3,6 @@ import torch.nn as nn
 import numpy as np
 from arguments import OptimizationParams
 from utils.sh_utils import eval_sh, eval_sh_coef
-import nvdiffrast.torch as dr
 import torch.nn.functional as F
 
 class DirectLightMap:
@@ -78,7 +77,7 @@ class DirectLightMap:
         query_y = (phi / np.pi) * 2 - 1
         query_x = - theta / np.pi
         grid = torch.stack((query_x, query_y)).permute(1, 0).unsqueeze(0).unsqueeze(0)
-        light_rgbs = F.grid_sample(envir_map, grid, align_corners=True).squeeze().permute(1, 0).reshape(-1, 3)
+        light_rgbs = F.grid_sample(envir_map, grid, align_corners=True)[0, :, 0].T
     
         return light_rgbs.reshape(*shape)
 

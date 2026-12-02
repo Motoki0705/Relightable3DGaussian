@@ -8,7 +8,7 @@ from utils.graphics_utils import getWorld2View2, getProjectionMatrix, getProject
 class Camera(nn.Module):
     def __init__(self, colmap_id, R, T, FoVx, FoVy, fx, fy, cx, cy, image, image_name, uid,
                  trans=np.array([0.0, 0.0, 0.0]), scale=1.0, data_device="cuda",
-                 height=None, width=None, depth=None, normal=None, image_mask=None):
+                 height=None, width=None, depth=None, normal=None, image_mask=None, *, unmasked=False, pixel_centers=False):
         super(Camera, self).__init__()
 
         self.uid = uid
@@ -38,12 +38,12 @@ class Camera(nn.Module):
             self.image_width = width
             self.image_height = height
 
-        if depth is not None:
+        if depth is not None or unmasked:
             self.depth = depth
         else:
             self.depth = torch.zeros((1, self.image_height, self.image_width), dtype=torch.float32, device=data_device)
 
-        if normal is not None:
+        if normal is not None or unmasked:
             self.normal = normal
         else:
             self.normal = torch.zeros((3, self.image_height, self.image_width), dtype=torch.float32, device=data_device)
@@ -51,7 +51,8 @@ class Camera(nn.Module):
         if image_mask is not None:
             self.image_mask = image_mask
         else:
-            self.image_mask = torch.ones_like(self.depth)
+            self.image_mask = (torch.ones((1, 1, 1), device=self.data_device) if unmasked
+                               else torch.ones_like(self.depth))
 
         self.zfar = 100.0
         self.znear = 0.01
@@ -65,8 +66,12 @@ class Camera(nn.Module):
             self.projection_matrix = getProjectionMatrix(znear=self.znear, zfar=self.zfar, fovX=self.FoVx,
                                                          fovY=self.FoVy).transpose(0, 1).cuda()
         else:
+            # The CUDA viewport maps NDC onto integer pixel centers with a -0.5
+            # shift. Keep the original K for depth backprojection and ray generation.
+            offset = 0.5 if pixel_centers else 0
             self.projection_matrix = getProjectionMatrixCenterShift(
-                self.znear, self.zfar, cx, cy, fx, fy, self.image_width, self.image_height).transpose(0, 1).cuda()
+                self.znear, self.zfar, cx + offset, cy + offset, fx, fy,
+                self.image_width, self.image_height).transpose(0, 1).cuda()
 
         self.full_proj_transform = (
             self.world_view_transform.unsqueeze(0).bmm(self.projection_matrix.unsqueeze(0))).squeeze(0)

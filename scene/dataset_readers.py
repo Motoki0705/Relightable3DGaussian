@@ -66,7 +66,7 @@ def getNerfppNorm(cam_info):
     return {"translate": translate, "radius": radius}
 
 
-def readColmapCameras(cam_extrinsics, cam_intrinsics, images_folder, debug=False):
+def readColmapCameras(cam_extrinsics, cam_intrinsics, images_folder, debug=False, *, unmasked_metadata=False):
     cam_infos = []
     for idx, key in enumerate(cam_extrinsics):
         sys.stdout.write('\r')
@@ -79,7 +79,7 @@ def readColmapCameras(cam_extrinsics, cam_intrinsics, images_folder, debug=False
         height = intr.height
         width = intr.width
 
-        uid = intr.id
+        uid = extr.id if unmasked_metadata else intr.id
         R = np.transpose(qvec2rotmat(extr.qvec))
         T = np.array(extr.tvec)
 
@@ -106,11 +106,14 @@ def readColmapCameras(cam_extrinsics, cam_intrinsics, images_folder, debug=False
 
         image_path = os.path.join(images_folder, os.path.basename(extr.name))
         image_name = os.path.basename(image_path).split(".")[0]
-        image = load_img_rgb(image_path)
-
-        mask_path = os.path.join(os.path.dirname(images_folder), "masks", os.path.basename(extr.name))
-        mask = 1.0 - load_mask_bool(mask_path) / 255
-        image = image * mask
+        if unmasked_metadata:
+            image = None
+            mask = None
+        else:
+            image = load_img_rgb(image_path)
+            mask_path = os.path.join(os.path.dirname(images_folder), "masks", os.path.basename(extr.name))
+            mask = 1.0 - load_mask_bool(mask_path) / 255
+            image = image * mask
         cam_info = CameraInfo(uid=uid, R=R, T=T, FovX=Fovx, FovY=FovY, fx=focal_length_x, fy=focal_length_y, cx=ppx,
                               cy=ppy, image=image, image_path=image_path, image_name=image_name, width=width, height=height,
                               image_mask=mask)

@@ -42,7 +42,7 @@ def render_view(viewpoint_camera: Camera, pc: GaussianModel, pipe, bg_color: tor
         sh_degree=pc.active_sh_degree,
         campos=viewpoint_camera.camera_center,
         prefiltered=False,
-        backward_geometry=True,
+        backward_geometry=not dict_params.get("freeze_geometry", False),
         computer_pseudo_normal=True,
         debug=pipe.debug
     )
@@ -83,18 +83,22 @@ def render_view(viewpoint_camera: Camera, pc: GaussianModel, pipe, bg_color: tor
     base_color = pc.get_base_color
     roughness = pc.get_roughness
     normal = pc.get_normal
-    incidents = pc.get_incidents  # incident shs
     viewdirs = F.normalize(viewpoint_camera.camera_center - means3D, dim=-1)
 
-    dir_pp = (pc.get_xyz - viewpoint_camera.camera_center.repeat(pc.get_shs.shape[0], 1))
-    dir_pp_normalized = F.normalize(dir_pp, dim=-1)
-    
-    if is_training:
+    if "hemisphere_cache" in dict_params:
+        # Import here to keep the public renderer independent of B00 helpers.
+        from tennis_s2.lighting import integrate_model
+
+        brdf_color, extra_results = integrate_model(
+            pc, normal.detach(), viewdirs, direct_light_env_light, dict_params, is_training,
+        )
+    elif is_training:
         brdf_color, extra_results = rendering_equation(
-            base_color, roughness, normal.detach(), viewdirs, incidents,
+            base_color, roughness, normal.detach(), viewdirs, pc.get_incidents,
             direct_light_env_light, visibility_precompute=pc._visibility_tracing, 
             incident_dirs_precompute=pc._incident_dirs, incident_areas_precompute=pc._incident_areas)
     else:
+        incidents = pc.get_incidents
         chunk_size = 100000
         brdf_color = []
         extra_results = []
@@ -143,6 +147,8 @@ def render_view(viewpoint_camera: Camera, pc: GaussianModel, pipe, bg_color: tor
         features=features,
     )
 
+    # The rasterizer's feature channels are already alpha-premultiplied.
+    linear_foreground = rendered_feature[2:5]
     mask = num_contrib > 0
     rendered_feature = rendered_feature / rendered_opacity.clamp_min(1e-5) * mask
     feature_dict = {}
@@ -194,6 +200,7 @@ def render_view(viewpoint_camera: Camera, pc: GaussianModel, pipe, bg_color: tor
 
     results.update(feature_dict)
     results["diffuse_light"] = extra_results["diffuse_light"]
+    results["base_color_linear"] = rendered_base_color
     try:
         results["env"] = direct_light_env_light.get_env
     except:
@@ -205,6 +212,10 @@ def render_view(viewpoint_camera: Camera, pc: GaussianModel, pipe, bg_color: tor
         results["render_env"] = rendered_image + (1 - rendered_opacity) * rgb_to_srgb(direct_env)
         results["pbr_env"] = rgb_to_srgb(pbr * rendered_opacity + (1 - rendered_opacity) * direct_env)
         results["env_only"] = rgb_to_srgb(direct_env)
+        background = direct_env
+        if dict_params.get("sun") is not None:
+            background = background + dict_params["sun"].background(directions.permute(1, 2, 0)).permute(2, 0, 1)
+        results["pbr_env_linear"] = linear_foreground + (1 - rendered_opacity) * background
         
     return results
 
@@ -341,9 +352,14 @@ def rendering_equation(base_color, roughness, normals, viewdirs,
                               visibility_precompute=None, incident_dirs_precompute=None, incident_areas_precompute=None):
     incident_dirs, incident_areas = incident_dirs_precompute, incident_areas_precompute
 
-    deg = int(np.sqrt(incidents.shape[1]) - 1)
     global_incident_lights = direct_light_env_light.direct_light(incident_dirs)
-    local_incident_lights = eval_sh(deg, incidents.transpose(1, 2).view(-1, 1, 3, (deg + 1) ** 2), incident_dirs).clamp_min(0)
+    if incidents is None:
+        local_incident_lights = torch.zeros_like(global_incident_lights)
+    else:
+        deg = int(np.sqrt(incidents.shape[1]) - 1)
+        local_incident_lights = eval_sh(
+            deg, incidents.transpose(1, 2).reshape(-1, 1, 3, (deg + 1) ** 2), incident_dirs,
+        ).clamp_min(0)
     
     incident_visibility = visibility_precompute
     global_incident_lights = global_incident_lights * incident_visibility

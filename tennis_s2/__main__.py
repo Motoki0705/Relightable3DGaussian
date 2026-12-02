@@ -1,0 +1,54 @@
+"""Run one S2 stage in the fork's isolated, headless environment."""
+
+from argparse import ArgumentParser
+import json
+from pathlib import Path
+
+from .fit import fit
+from .fixture import fixture
+from .render import bake, render_scene
+from .run_state import GpuLimits
+from .visibility import validate_trace_scale
+
+
+def main():
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--request", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--cache", type=Path, required=True)
+    parser.add_argument("--chunk", type=int, default=8192)
+    stages = parser.add_subparsers(dest="command", required=True)
+    stages.add_parser("fixture").set_defaults(execute=fixture)
+    training = stages.add_parser("fit")
+    training.set_defaults(execute=fit)
+    training.add_argument("stage", choices=("geometry", "material"))
+    training.add_argument("--stop-after", type=int, required=True)
+    training.add_argument("--save-every", type=int, default=1000)
+    training.add_argument("--initialize-from", type=Path)
+    training.add_argument("--resume", type=Path)
+    training.add_argument("--seed", type=int, default=42)
+    training.add_argument("--smoke", action="store_true")
+    baking = stages.add_parser("bake")
+    baking.set_defaults(execute=bake)
+    baking.add_argument("--checkpoint", type=Path, required=True)
+    rendering = stages.add_parser("render")
+    rendering.set_defaults(execute=render_scene)
+    rendering.add_argument("--checkpoint", type=Path, required=True)
+    rendering.add_argument("--smoke", action="store_true")
+    rendering.add_argument("--qa", action="store_true")
+    args = parser.parse_args()
+    payload = json.loads(args.request.read_text())
+    schema = "r3dg_tennis_fixture_v1" if args.command == "fixture" else "r3dg_tennis_b00_v1"
+    if payload["schema"] != schema or args.chunk < 1 or args.chunk > 8192:
+        parser.error("Unexpected request schema or chunk size outside 1–8192")
+    validate_trace_scale(payload["units_per_metre"], payload["ray_bias_m"], payload["ray_near_m"])
+    if "scene_root" in payload:
+        payload["scene_root"] = Path(payload["scene_root"])
+        if args.output.resolve().is_relative_to(payload["scene_root"].resolve()):
+            parser.error("The frozen COLMAP input is read-only")
+    args.output.mkdir(parents=True, exist_ok=True)
+    args.execute(args, payload, GpuLimits())
+
+
+if __name__ == "__main__":
+    main()

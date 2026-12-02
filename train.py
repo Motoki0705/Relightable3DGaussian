@@ -15,7 +15,6 @@ from utils.image_utils import psnr, visualize_depth
 from utils.system_utils import prepare_output_and_logger
 from argparse import ArgumentParser
 from arguments import ModelParams, PipelineParams, OptimizationParams
-from gui import GUI
 from scene.direct_light_map import DirectLightMap
 from utils.graphics_utils import rgb_to_srgb
 from torchvision.utils import save_image, make_grid
@@ -79,6 +78,8 @@ def training(dataset: ModelParams, opt: OptimizationParams, pipe: PipelineParams
     """ GUI """
     windows = None
     if args.gui:
+        from gui import GUI
+
         cam = scene.getTrainCameras()[0]
         c2w = cam.c2w.detach().cpu().numpy()
         center = gaussians.get_xyz.mean(dim=0).detach().cpu().numpy()

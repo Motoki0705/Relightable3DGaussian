@@ -1,0 +1,172 @@
+"""Two training stages using the public R3DG losses and rasterizer."""
+
+from argparse import ArgumentParser
+import random
+import time
+
+import numpy as np
+import torch
+
+from arguments import OptimizationParams
+from gaussian_renderer import render_fn_dict
+from scene.gaussian_model import GaussianModel
+
+from .data import capture_camera, read_captures, seed_points
+from .run_state import (Measurement, checkpoint_path, freeze_model, make_env, read_checkpoint,
+                        restore_model, restore_rng, save_checkpoint, seed_rng)
+from .visibility import VisibilityCache, cache_key, frozen_digest, hemisphere_identity
+
+
+STAGE_STEPS = {"geometry": 30_000, "material": 10_000}
+HEMISPHERE_SAMPLES = 64
+
+
+def options(stage):
+    opt = OptimizationParams(ArgumentParser())
+    opt.iterations = STAGE_STEPS[stage]
+    if stage == "geometry":
+        opt.lambda_normal_render_depth = 0.01
+        opt.lambda_normal_smooth = 0.01
+    else:
+        opt.lambda_light = 0.0001
+        opt.lambda_base_color_smooth = 0.01
+        opt.lambda_roughness_smooth = 0.01
+    return opt
+
+
+class Pipeline:
+    debug = False
+    compute_cov3D_python = False
+    compute_SHs_python = False
+
+
+def hemisphere_for(model, payload, digest):
+    return hemisphere_identity(model, HEMISPHERE_SAMPLES, digest, payload["units_per_metre"],
+                               payload["ray_bias_m"], payload["ray_near_m"])
+
+
+def update_density(model, result, opt, step, extent):
+    with torch.no_grad():
+        if step >= opt.densify_until_iter:
+            return
+        visible = result["visibility_filter"]
+        model.add_densification_stats(result["viewspace_points"], visible, result["weights"])
+        model.max_radii2D[visible] = torch.maximum(model.max_radii2D[visible], result["radii"][visible])
+        if step > opt.densify_from_iter and step % opt.densification_interval == 0:
+            threshold = 20 if step > opt.opacity_reset_interval else None
+            model.densify_and_prune(opt.densify_grad_threshold, 0.005, extent, threshold,
+                                    opt.densify_grad_normal_threshold)
+        if step % opt.opacity_reset_interval == 0:
+            model.reset_opacity()
+
+
+def fit(args, payload, gpu):
+    train_ids = payload["train_ids"]
+    split, extent = read_captures(payload["scene_root"], train_ids)
+    captures = split["train"]
+    material = args.stage == "material"
+    opt = options(args.stage)
+    identity = {
+        "scene_sha256": payload["scene_sha256"], "train_ids": train_ids,
+        "seed": args.seed, "optimization": vars(opt),
+        "brdf_chunk": args.chunk if material else None, "hemisphere_key": None,
+    }
+    if not 0 < args.stop_after <= opt.iterations or args.save_every < 1:
+        raise ValueError("Invalid training interval")
+    if args.resume and args.initialize_from:
+        raise ValueError("Choose a same-stage resume or a stage initialization")
+    if bool(args.initialize_from) != (material and not args.resume):
+        raise ValueError("New material training needs a geometry checkpoint")
+    measurement = Measurement(gpu, args.stage, args.output)
+    seed_rng(args.seed)
+    state = read_checkpoint(args.resume or args.initialize_from) if args.resume or material else None
+    if state is not None:
+        if state["identity"]["scene_sha256"] != identity["scene_sha256"]:
+            raise ValueError("Checkpoint and capture scene differ")
+        if args.resume and state["stage"] != args.stage:
+            raise ValueError("Cannot resume a different stage")
+        if args.initialize_from and (state["stage"] != "geometry" or
+                                     state["identity"]["train_ids"] != train_ids or
+                                     state["identity"]["seed"] != args.seed or
+                                     (not args.smoke and state["step"] != STAGE_STEPS["geometry"])):
+            raise ValueError("Incompatible geometry initialization")
+        model = restore_model(state, to_material=bool(args.initialize_from), opt=opt, resume=bool(args.resume))
+    else:
+        model = GaussianModel(3)
+        model.create_from_pcd(seed_points(payload["scene_root"]), extent)
+
+    if not args.resume:
+        model.training_setup(opt)
+
+    frozen = None
+    env = None
+    params = {}
+    if material:
+        freeze_model(model)
+        frozen = frozen_digest(model)
+        hemisphere = VisibilityCache(args.cache, hemisphere_for(model, payload, frozen))
+        identity["hemisphere_key"] = cache_key(hemisphere.identity)
+        env = make_env(opt, state if args.resume else None, train=True)
+        params.update(env_light=env, hemisphere_cache=hemisphere, brdf_chunk=args.chunk, freeze_geometry=True)
+
+    first = 0
+    remaining = []
+    if args.resume:
+        if state["identity"] != identity:
+            raise ValueError("Same-stage resume requires the original settings")
+        first = state["step"]
+        remaining = state["remaining_cameras"]
+        if len(remaining) != len(set(remaining)) or not set(remaining) <= set(train_ids):
+            raise ValueError("Invalid remaining camera order in checkpoint")
+        restore_rng(state["rng"])
+    if first >= args.stop_after:
+        raise ValueError("The stop step must follow the checkpoint")
+    background = torch.zeros(3, device="cuda")
+    render = render_fn_dict["neilf" if material else "render"]
+    pipeline = Pipeline()
+
+    for step in range(first + 1, args.stop_after + 1):
+        measurement.guard()
+        start = time.perf_counter()
+        if not remaining:
+            remaining = list(train_ids)
+        uid = remaining.pop(random.randrange(len(remaining)))
+        camera = capture_camera(captures[uid])
+        begin, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        begin.record()
+        if not material:
+            model.update_learning_rate(step)
+            if step % 1000 == 0:
+                model.oneupSHdegree()
+        result = render(camera, model, pipeline, background, opt=opt, is_training=True,
+                        dict_params=params, iteration=step)
+        loss = result["loss"]
+        if not torch.isfinite(loss).item():
+            raise RuntimeError(f"Nonfinite {args.stage} loss at step {step}")
+        loss.backward()
+        if not material:
+            update_density(model, result, opt, step, extent)
+        model.step()
+        if env is not None:
+            env.step()
+        end.record()
+        end.synchronize()
+        measurement.cuda_seconds.append(begin.elapsed_time(end) / 1000)
+        measurement.step_seconds.append(time.perf_counter() - start)
+        print(f"{args.stage} step={step} capture={uid} loss={result['tb_dict']['loss']:.8g}", flush=True)
+        del result, loss, camera
+
+        if step % args.save_every == 0 or step == args.stop_after:
+            if material and frozen_digest(model) != frozen:
+                raise RuntimeError("Material optimization changed the frozen geometry")
+            path = checkpoint_path(args.output, args.stage, step)
+            save_checkpoint(path, model, env, args.stage, step, identity, remaining)
+            if step == opt.iterations:
+                model.save_ply(str(args.output / f"{args.stage}-{step:06d}.ply"))
+
+    steady = measurement.step_seconds[1:] or measurement.step_seconds
+    measurement.finish(
+        len(model.get_xyz), first_step=first + 1, last_step=args.stop_after, frozen_sha256=frozen_digest(model),
+        steady_median_seconds_per_step=float(np.median(steady)), checkpoint=str(path),
+        split_counts={name: len(rows) for name, rows in split.items()}, train_views=len(train_ids),
+    )

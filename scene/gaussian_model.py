@@ -387,22 +387,7 @@ class GaussianModel:
                  self._visibility_dc,
                  self._visibility_rest) = model_args[15:]
             else:
-                self._base_color = nn.Parameter(torch.zeros_like(self._xyz).requires_grad_(True))
-                roughness = torch.zeros_like(self._xyz[..., :1])
-                # roughness = self.inverse_roughness_activation(torch.full((self._xyz.shape[0], 1), 0.9, dtype=torch.float, device="cuda"))
-                self._roughness = nn.Parameter(roughness.requires_grad_(True))
-                incidents = torch.zeros((self._xyz.shape[0], 3, (self.max_sh_degree + 1) ** 2)).float().cuda()
-
-                self._incidents_dc = nn.Parameter(
-                    incidents[:, :, 0:1].transpose(1, 2).contiguous().requires_grad_(True))
-                self._incidents_rest = nn.Parameter(
-                    incidents[:, :, 1:].transpose(1, 2).contiguous().requires_grad_(True))
-
-                visibility = torch.zeros((self._xyz.shape[0], 1, 4 ** 2)).float().cuda()
-                self._visibility_dc = nn.Parameter(
-                    visibility[:, :, 0:1].transpose(1, 2).contiguous().requires_grad_(True))
-                self._visibility_rest = nn.Parameter(
-                    visibility[:, :, 1:].transpose(1, 2).contiguous().requires_grad_(True))
+                self.initialize_materials()
 
         if restore_optimizer:
             # TODO automatically match the opt_dict
@@ -441,19 +426,17 @@ class GaussianModel:
         self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
 
         if self.use_pbr:
-            base_color = torch.zeros_like(fused_point_cloud)
-            roughness = torch.zeros((fused_point_cloud.shape[0], 1), dtype=torch.float, device="cuda")
+            self.initialize_materials()
 
-            self._base_color = nn.Parameter(base_color.requires_grad_(True))
-            self._roughness = nn.Parameter(roughness.requires_grad_(True))
-
-            incidents = torch.zeros((self._xyz.shape[0], 3, (self.max_sh_degree + 1) ** 2)).float().cuda()
-            self._incidents_dc = nn.Parameter(incidents[:, :, 0:1].transpose(1, 2).contiguous().requires_grad_(True))
-            self._incidents_rest = nn.Parameter(incidents[:, :, 1:].transpose(1, 2).contiguous().requires_grad_(True))
-
-            visibility = torch.zeros((self._xyz.shape[0], 1, 4 ** 2)).float().cuda()
-            self._visibility_dc = nn.Parameter(visibility[:, :, 0:1].transpose(1, 2).contiguous().requires_grad_(True))
-            self._visibility_rest = nn.Parameter(visibility[:, :, 1:].transpose(1, 2).contiguous().requires_grad_(True))
+    def initialize_materials(self):
+        self._base_color = nn.Parameter(torch.zeros_like(self._xyz))
+        self._roughness = nn.Parameter(torch.zeros_like(self._xyz[:, :1]))
+        shape = (self._xyz.shape[0], (self.max_sh_degree + 1) ** 2, 3)
+        incidents = self._xyz.new_zeros(shape)
+        self._incidents_dc = nn.Parameter(incidents[:, :1].contiguous())
+        self._incidents_rest = nn.Parameter(incidents[:, 1:].contiguous())
+        self._visibility_dc = nn.Parameter(self._xyz.new_zeros((self._xyz.shape[0], 1, 1)))
+        self._visibility_rest = nn.Parameter(self._xyz.new_zeros((self._xyz.shape[0], 15, 1)))
 
     def training_setup(self, training_args: OptimizationParams):
         self.percent_dense = training_args.percent_dense

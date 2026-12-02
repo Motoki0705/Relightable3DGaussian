@@ -2,11 +2,9 @@
 import torch
 import torch.nn.functional as F
 import numpy as np
-import nvdiffrast.torch as dr
 import imageio
 import pyexr
 from utils.graphics_utils import srgb_to_rgb
-imageio.plugins.freeimage.download()
 
 class EnvLight(torch.nn.Module):
     def __init__(self, path=None, scale=1.0):
@@ -48,6 +46,6 @@ class EnvLight(torch.nn.Module):
         query_y = (phi / np.pi) * 2 - 1
         query_x = - theta / np.pi
         grid = torch.stack((query_x, query_y)).permute(1, 0).unsqueeze(0).unsqueeze(0)
-        light_rgbs = F.grid_sample(envir_map, grid, align_corners=True).squeeze().permute(1, 0).reshape(-1, 3)
+        light_rgbs = F.grid_sample(envir_map, grid, align_corners=True)[0, :, 0].T
     
         return light_rgbs.reshape(*shape)
