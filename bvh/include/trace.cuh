@@ -52,6 +52,6 @@ void trace_bvh_opacity_cuda(int32_t num_rays, int32_t* nodes, float* aabbs,
                     float3* means3D, float* covs3D,
                     float* opacities, float3* normals,
                     int32_t* contributes,
-                    float* rendered_opacity);
+                    float* rendered_opacity, float min_distance);
 
 #endif //BVH_TRACE_CUH

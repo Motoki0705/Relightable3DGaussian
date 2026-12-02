@@ -89,7 +89,7 @@ std::tuple<torch::Tensor, torch::Tensor>
 trace_bvh_opacity(const torch::Tensor& nodes, const torch::Tensor& aabbs,
           const torch::Tensor& rays_o, const torch::Tensor& rays_d,
           const torch::Tensor& means3D, const torch::Tensor& covs3D,
-          const torch::Tensor& opacities, const torch::Tensor& normals){
+          const torch::Tensor& opacities, const torch::Tensor& normals, float min_distance){
     int32_t num_rays = rays_o.numel() / rays_o.size(-1);
     auto rays_o_shape = rays_o.sizes().slice(0, rays_o.dim() - 1);
 //     auto rays_o_shape = rays_o.sizes().vec();
@@ -111,7 +111,8 @@ trace_bvh_opacity(const torch::Tensor& nodes, const torch::Tensor& aabbs,
                    opacities.contiguous().data_ptr<float>(),
                    (float3*)normals.contiguous().data_ptr<float>(),
                    num_contributes.contiguous().data_ptr<int32_t>(),
-                   rendered_opacity.contiguous().data_ptr<float>());
+                   rendered_opacity.contiguous().data_ptr<float>(),
+                   min_distance);
     return std::make_tuple(num_contributes, rendered_opacity);
 }
 

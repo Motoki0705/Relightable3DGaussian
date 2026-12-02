@@ -1,28 +1,13 @@
-import os
-import numpy as np
+import math
+
 import torch
-import torch.nn.functional as F
-from torch.utils.cpp_extension import load
+
 from utils.general_utils import build_rotation
 
 try:
     from bvh_tracing import _C
-except Exception as e:
-    _src_path = os.path.dirname(os.path.abspath(__file__))
-    _C = load(
-        name='_bvh_tracing',
-        extra_cuda_cflags=["-O3", "--expt-extended-lambda"],
-        extra_cflags=["-O3"],
-        sources=[os.path.join(_src_path, 'src', f) for f in [
-            'bvh.cu',
-            'trace.cu',
-            'construct.cu',
-            'bindings.cpp',
-        ]],
-        extra_include_paths=[
-            os.path.join(_src_path, 'include'),
-        ],
-        verbose=True)
+except ImportError as exc:
+    raise ImportError("Install the prebuilt bvh_tracing wheel before using R3DG") from exc
 
 
 class RayTracer:
@@ -59,12 +44,15 @@ class RayTracer:
         self.tree, self.aabb, self.morton = _C.create_bvh(means3D, scales, rotations, nodes, aabbs)
 
     @torch.no_grad()
-    def trace_visibility(self, rays_o, rays_d, means3D, symm_inv, opacity, normals):
-        rays_o = rays_o + rays_d * 0.05
+    def trace_visibility(self, rays_o, rays_d, means3D, symm_inv, opacity, normals,
+                         *, origin_offset=0.05, min_distance=0.01):
+        if not all(math.isfinite(v) and v >= 0 for v in (origin_offset, min_distance)):
+            raise ValueError("BVH distances must be finite and nonnegative")
+        rays_o = rays_o + rays_d * origin_offset
         cotrib, opa = _C.trace_bvh_opacity(self.tree, self.aabb,
                                                  rays_o, rays_d,
                                                  means3D, symm_inv,
-                                                 opacity, normals)
+                                                 opacity, normals, min_distance)
         return {
             "visibility": opa.unsqueeze(-1),
             "contribute": cotrib.unsqueeze(-1),

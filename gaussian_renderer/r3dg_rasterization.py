@@ -1,4 +1,3 @@
-import os
 from typing import NamedTuple
 import torch.nn as nn
 import torch
@@ -6,22 +5,8 @@ from utils.system_utils import Timing
 
 try:
     from r3dg_rasterization import _C
-except Exception as e:
-    from torch.utils.cpp_extension import load
-
-    parent_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                              "r3dg-rasterization")
-    _C = load(
-        name='r3dg_rasterization',
-        extra_cuda_cflags=["-I " + os.path.join(parent_dir, "third_party/glm/"), "-O3"],
-        extra_cflags=["-O3"],
-        sources=[
-            os.path.join(parent_dir, "cuda_rasterizer/rasterizer_impl.cu"),
-            os.path.join(parent_dir, "cuda_rasterizer/forward.cu"),
-            os.path.join(parent_dir, "cuda_rasterizer/backward.cu"),
-            os.path.join(parent_dir, "rasterize_points.cu"),
-            os.path.join(parent_dir, "ext.cpp")],
-        verbose=True)
+except ImportError as exc:
+    raise ImportError("Install the prebuilt r3dg_rasterization wheel before using R3DG") from exc
 
 
 def cpu_deep_copy_tuple(input_tuple):

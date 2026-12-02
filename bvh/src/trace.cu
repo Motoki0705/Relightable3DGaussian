@@ -198,7 +198,7 @@ void trace_bvh_opacity_cuda(int32_t num_rays, int32_t* nodes, float* aabbs,
                     float3* means3D, float* covs3D,
                     float* opacities, float3* normals,
                     int32_t* num_contributes,
-                    float* rendered_opacity){
+                    float* rendered_opacity, float min_distance){
 //         cudaEvent_t start, stop;
 //         cudaEventCreate(&start);
 //         cudaEventCreate(&stop);
@@ -209,7 +209,7 @@ void trace_bvh_opacity_cuda(int32_t num_rays, int32_t* nodes, float* aabbs,
                      thrust::make_counting_iterator<int32_t>(0),
                      thrust::make_counting_iterator<int32_t>(num_rays),
                      [nodes, aabbs_internal, rays_o, rays_d, num_contributes,
-                     means3D, covs3D, opacities, normals, rendered_opacity] __device__ (int32_t idx)
+                     means3D, covs3D, opacities, normals, rendered_opacity, min_distance] __device__ (int32_t idx)
                      {
                          IndexStack<int32_t> stack_device;
                          stack_device.push(0);
@@ -235,7 +235,7 @@ void trace_bvh_opacity_cuda(int32_t num_rays, int32_t* nodes, float* aabbs,
                                         if (normal.x*ray_d.x+normal.y*ray_d.y+normal.z*ray_d.z>0) continue;
 
                                         float t = ray_intersects(means3D[object_id2], covs3D + object_id2*6, ray_o, ray_d);
-                                         if (t<0.01){
+                                         if (t <= min_distance){
                                             continue;
                                          }
                                          float3 pos = {
