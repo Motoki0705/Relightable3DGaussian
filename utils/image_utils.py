@@ -1,11 +1,12 @@
 import torch
 import numpy as np
-import matplotlib
 
 
 def visualize_depth(depth, near=0.2, far=13):
+    from matplotlib import colormaps
+
     depth = depth[0].detach().cpu().numpy()
-    colormap = matplotlib.colormaps['turbo']
+    colormap = colormaps['turbo']
     curve_fn = lambda x: -np.log(x + np.finfo(np.float32).eps)
     eps = np.finfo(np.float32).eps
     near = near if near else depth.min()
