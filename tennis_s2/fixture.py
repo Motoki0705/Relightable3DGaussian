@@ -73,6 +73,28 @@ def trace_fixture(tracer, recipes, expected_shadow_length):
     return entries
 
 
+def verify_brdf_chunks(camera, model, env, hemisphere, chunk):
+    renderer = render_fn_dict["neilf"]
+    black = torch.zeros(3, device="cuda")
+    opt = options("material")
+    count = len(model.get_xyz)
+    model._visibility_tracing = hemisphere.tensor("visibility", 0, count)
+    model._incident_dirs = hemisphere.tensor("directions", 0, count)
+    model._incident_areas = hemisphere.tensor("areas", 0, count)
+    parameters = (model._base_color, model._roughness, model._incidents_dc, env.env)
+    full = renderer(camera, model, Pipeline(), black, opt=opt, is_training=True,
+                    dict_params=dict(env_light=env, freeze_geometry=True))
+    full_grads = torch.autograd.grad(full["loss"], parameters)
+    chunked = renderer(camera, model, Pipeline(), black, opt=opt, is_training=True,
+                       dict_params=render_params(hemisphere, min(chunk, 256), env))
+    chunked_grads = torch.autograd.grad(chunked["loss"], parameters)
+    torch.testing.assert_close(full["pbr"], chunked["pbr"], atol=2e-6, rtol=1e-5)
+    for full_grad, chunked_grad in zip(full_grads, chunked_grads, strict=True):
+        torch.testing.assert_close(full_grad, chunked_grad, atol=2e-6, rtol=1e-4)
+    model._visibility_tracing = model._incident_dirs = model._incident_areas = None
+    return (full["pbr"] - chunked["pbr"]).abs().max().item()
+
+
 def material_step(camera, model, env, hemisphere, chunk):
     black = torch.zeros(3, device="cuda")
     params = render_params(hemisphere, chunk, env)
@@ -115,6 +137,7 @@ def fixture(args, payload, gpu):
     pixels = ((clip[:2] / clip[3] + 1) * point.new_tensor([w, h]) - 1) / 2
     torch.testing.assert_close(pixels, point.new_tensor([54.567647, 40.173529]), atol=2e-5, rtol=0)
 
+    chunk_error = verify_brdf_chunks(camera, model, env, hemisphere, args.chunk)
     gradients = material_step(camera, model, env, hemisphere, args.chunk)
     resume_path = args.output / "fixture-material.pt"
     save_checkpoint(resume_path, model, env, "material", 1, {"fixture": True}, ["held-out"])
@@ -150,6 +173,7 @@ def fixture(args, payload, gpu):
     (args.output / "fixture-checks.json").write_text(json.dumps({
         "post_and_panel": shadows, "noncentral_projected_pixel": pixels.tolist(),
         "brdf_gradient_max": gradients, "max_direct_linear_increment": float(delta.max()),
+        "chunked_brdf_max_abs_error": chunk_error,
         "same_stage_checkpoint": True, "geometry_sha256": ident["frozen_sha256"],
     }, indent=2) + "\n")
     measure.finish(len(restored.get_xyz), checkpoint=str(resume_path))

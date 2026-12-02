@@ -44,7 +44,7 @@ def read_captures(root, train_ids):
     train = by_split["train"]
     if not train_ids or len(set(train_ids)) != len(train_ids) or not set(train_ids) <= train.keys():
         raise ValueError("The ordered training selection must be a unique subset of the fixed split")
-    return by_split, getNerfppNorm(list(train.values()))["radius"]
+    return by_split, float(getNerfppNorm(list(train.values()))["radius"])
 
 
 def seed_points(root):
