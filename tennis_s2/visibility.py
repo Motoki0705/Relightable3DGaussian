@@ -12,9 +12,11 @@ import torch
 from bvh import RayTracer
 from scene.gaussian_model import sample_incident_rays
 
+from .court import weather_box_mask
+
 
 FROZEN_FIELDS = ("_xyz", "_rotation", "_scaling", "_normal", "_opacity", "_shs_dc", "_shs_rest")
-SCHEMA = "r3dg_visibility_v2"
+SCHEMA = "r3dg_visibility_v3"
 
 
 def frozen_digest(model):
@@ -31,27 +33,38 @@ def cache_key(identity):
 
 
 class TraceScene:
-    def __init__(self, model, units_per_metre, bias_m, near_m):
+    def __init__(self, model, units_per_metre, bias_m, near_m, caster_plan=None, *, diagnostic_mask=None):
         self.points = model.get_xyz.detach()
         self.normals = model.get_normal.detach()
-        self.opacity = model.get_opacity[:, 0].detach().contiguous()
-        self.inverse_cov = model.get_inverse_covariance().detach()
+        self.caster_mask = (slice(None) if caster_plan is None
+                            else weather_box_mask(self.points, caster_plan))
+        if diagnostic_mask is not None:
+            self.caster_mask = self.caster_mask & diagnostic_mask
+        self.caster_points = self.points[self.caster_mask]
+        scales = model.get_scaling.detach()[self.caster_mask]
+        rotations = model.get_rotation.detach()[self.caster_mask]
+        self.caster_normals = self.normals[self.caster_mask]
+        self.opacity = model.get_opacity[:, 0].detach()[self.caster_mask].contiguous()
+        self.inverse_cov = model.get_inverse_covariance().detach()[self.caster_mask]
         self.bias = units_per_metre * bias_m
         self.near = units_per_metre * near_m
-        self.tracer = RayTracer(self.points, model.get_scaling.detach(), model.get_rotation.detach())
+        self.tracer = RayTracer(self.caster_points, scales, rotations) if len(self.caster_points) else None
 
     def trace(self, origins, directions):
+        if self.tracer is None:
+            return origins.new_ones((*origins.shape[:-1], 1))
         return self.tracer.trace_visibility(
-            origins, directions, self.points, self.inverse_cov, self.opacity, self.normals,
+            origins, directions, self.caster_points, self.inverse_cov, self.opacity, self.caster_normals,
             origin_offset=self.bias, min_distance=self.near,
         )["visibility"]
 
 
-def hemisphere_identity(model, count, geometry_digest, units, bias_m, near_m):
+def hemisphere_identity(model, count, geometry_digest, units, bias_m, near_m, caster_plan=None):
     return {
         "schema": SCHEMA, "kind": "fibonacci_hemisphere", "gaussians": len(model.get_xyz),
         "frozen_sha256": geometry_digest, "samples": count, "units_per_metre": units,
         "bias_m": bias_m, "near_m": near_m, "random_rotate": False,
+        "caster_plan": caster_plan,
     }
 
 
@@ -97,6 +110,7 @@ def populate(root, model, identity, chunk_size, guard, trace_scene=None):
     root.mkdir(parents=True, exist_ok=True)
     trace = trace_scene or TraceScene(
         model, identity["units_per_metre"], identity["bias_m"], identity["near_m"],
+        identity["caster_plan"],
     )
     count = identity["samples"]
     sun_directions = None

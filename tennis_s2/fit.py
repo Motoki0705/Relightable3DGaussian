@@ -12,7 +12,7 @@ from gaussian_renderer import render_fn_dict
 from scene.gaussian_model import GaussianModel
 
 from .data import capture_camera, read_captures, seed_points
-from .run_state import (Measurement, checkpoint_path, freeze_model, make_env, read_checkpoint,
+from .run_state import (Measurement, checkpoint_path, digest, freeze_model, make_env, read_checkpoint,
                         restore_model, restore_rng, save_checkpoint, seed_rng)
 from .visibility import VisibilityCache, cache_key, frozen_digest, hemisphere_identity
 
@@ -41,8 +41,11 @@ class Pipeline:
 
 
 def hemisphere_for(model, payload, digest):
+    plan = payload.get("receiver_plan")
     return hemisphere_identity(model, HEMISPHERE_SAMPLES, digest, payload["units_per_metre"],
-                               payload["ray_bias_m"], payload["ray_near_m"])
+                               payload["ray_bias_m"], payload["ray_near_m"],
+                               {name: plan[name] for name in ("weather_box", "nht_from_reference_court")}
+                               if plan is not None else None)
 
 
 def update_density(model, result, opt, step, extent):
@@ -79,7 +82,8 @@ def fit(args, payload, gpu):
         raise ValueError("New material training needs a geometry checkpoint")
     measurement = Measurement(gpu, args.stage, args.output)
     seed_rng(args.seed)
-    state = read_checkpoint(args.resume or args.initialize_from) if args.resume or material else None
+    source = args.resume or args.initialize_from
+    state = read_checkpoint(source) if source is not None else None
     if state is not None:
         if state["identity"]["scene_sha256"] != identity["scene_sha256"]:
             raise ValueError("Checkpoint and capture scene differ")
@@ -121,6 +125,8 @@ def fit(args, payload, gpu):
         restore_rng(state["rng"])
     if first >= args.stop_after:
         raise ValueError("The stop step must follow the checkpoint")
+    if args.expected_start_step is not None and first != args.expected_start_step:
+        raise ValueError(f"Expected previous step {args.expected_start_step}, found {first}")
     background = torch.zeros(3, device="cuda")
     render = render_fn_dict["neilf" if material else "render"]
     pipeline = Pipeline()
@@ -165,8 +171,11 @@ def fit(args, payload, gpu):
                 model.save_ply(str(args.output / f"{args.stage}-{step:06d}.ply"))
 
     steady = measurement.step_seconds[1:] or measurement.step_seconds
+    ply = path.with_suffix(".ply")
     measurement.finish(
         len(model.get_xyz), first_step=first + 1, last_step=args.stop_after, frozen_sha256=frozen_digest(model),
         steady_median_seconds_per_step=float(np.median(steady)), checkpoint=str(path),
+        checkpoint_sha256=digest(path), input_checkpoint_sha256=digest(source) if source else None,
+        point_cloud_sha256=digest(ply) if ply.is_file() else None,
         split_counts={name: len(rows) for name, rows in split.items()}, train_views=len(train_ids),
     )

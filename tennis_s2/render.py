@@ -35,18 +35,37 @@ def bake(args, payload, gpu):
     state = read_checkpoint(args.checkpoint)
     if state["stage"] != "geometry" or state["identity"]["scene_sha256"] != payload["scene_sha256"]:
         raise ValueError("Visibility bake requires the matching geometry checkpoint")
+    if payload["profile"] == "production" and (
+        state["step"] != STAGE_STEPS["geometry"]
+        or state["identity"]["train_ids"] != payload["train_ids"]
+    ):
+        raise ValueError("Production visibility bake requires the completed geometry fit")
     model = restore_model(state)
     identity = hemisphere_for(model, payload, state["frozen_sha256"])
     del state
-    cache = populate(args.cache, model, identity, args.chunk, measure.guard)
-    files = sum(f.stat().st_size for f in cache.directory.iterdir() if f.is_file())
+    tracer = TraceScene(model, identity["units_per_metre"], identity["bias_m"], identity["near_m"],
+                        identity["caster_plan"])
+    cache = populate(args.cache, model, identity, args.chunk, measure.guard, tracer)
+    paths = sorted(cache.directory.iterdir())
+    files = sum(f.stat().st_size for f in paths)
     measure.finish(len(model.get_xyz), directions=identity["samples"],
-                   visibility_bytes=files, cache=str(cache.directory))
+                   caster_gaussians=len(tracer.caster_points), frozen_sha256=identity["frozen_sha256"],
+                   input_checkpoint_sha256=digest(args.checkpoint), visibility_bytes=files,
+                   cache=str(cache.directory), cache_files_sha256={f.name: digest(f) for f in paths})
 
 
 @torch.no_grad()
 def render_scene(args, payload, gpu):
     measure = Measurement(gpu, "render", args.output)
+    checkpoint_sha = digest(args.checkpoint)
+    if payload["profile"] == "production":
+        if args.smoke or args.sunlight_gate is None:
+            raise ValueError("Production rendering requires a passed direct-sun qualification")
+        gate = json.loads(args.sunlight_gate.read_text())
+        if (gate["schema"] != "r3dg_direct_sun_v1" or gate["passed"] is not True
+                or gate["checkpoint_sha256"] != checkpoint_sha
+                or gate["receiver_plan_sha256"] != payload["receiver_plan_sha256"]):
+            raise ValueError("Production rendering requires a passed gate for this checkpoint and court")
     state = read_checkpoint(args.checkpoint)
     if (state["stage"] != "material"
             or state["identity"]["scene_sha256"] != payload["scene_sha256"]
@@ -60,7 +79,8 @@ def render_scene(args, payload, gpu):
     env = make_env(None, state)
     del state
     hemisphere = VisibilityCache(args.cache, identity)
-    tracer = TraceScene(model, identity["units_per_metre"], identity["bias_m"], identity["near_m"])
+    tracer = TraceScene(model, identity["units_per_metre"], identity["bias_m"], identity["near_m"],
+                        identity["caster_plan"])
     background = torch.zeros(3, device="cuda")
     render_neilf = render_fn_dict["neilf"]
     pipe = Pipeline()
@@ -73,7 +93,7 @@ def render_scene(args, payload, gpu):
     run = {
         "schema": "r3dg_linear_render_v1",
         "request_sha256": digest(args.request),
-        "checkpoint_sha256": digest(args.checkpoint),
+        "checkpoint_sha256": checkpoint_sha,
         "frozen_sha256": frozen,
         "fork_commit": os.environ["S2_FORK_COMMIT"],
         "qa": args.qa,

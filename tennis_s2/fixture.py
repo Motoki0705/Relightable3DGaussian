@@ -73,6 +73,28 @@ def trace_fixture(tracer, recipes, expected_shadow_length):
     return entries
 
 
+def trace_weather_box(model, payload):
+    box = {
+        "reference_court": "court-000", "minimum_m": [-2.1, -1.3, -0.01],
+        "maximum_m": [0.4, 1.3, 1.2],
+    }
+    plan = {"weather_box": box, "nht_from_reference_court": np.eye(4).tolist()}
+    trace = TraceScene(model, payload["units_per_metre"], payload["ray_bias_m"], payload["ray_near_m"], plan)
+    checks = []
+    for sign, recipe in zip((1, -1), payload["fixtures"], strict=True):
+        directions = trace.points.new_tensor(recipe["disk_samples"]["directions_in_nht_scene"])
+        rays = directions[None].expand(2, -1, -1)
+        probes = trace.points.new_tensor([[0.6 - sign * 0.25, 0.7, 0], [-sign * 0.8, 0, 0]])
+        visibility = trace.trace(probes[:, None].expand_as(rays), rays)[..., 0]
+        if not (visibility[0] > 0.9).all() or not (visibility[1] < 0.1).all():
+            raise RuntimeError("The weather box must exclude panel casters and keep post casters")
+        checks.append({"sign": sign, "outside_panel_visibility": visibility[0].tolist(),
+                       "inside_post_visibility": visibility[1].tolist()})
+    if len(trace.points) != len(model.get_xyz) or len(trace.caster_points) >= len(trace.points):
+        raise RuntimeError("The weather box must restrict casters while retaining every receiver")
+    return {"receivers": len(trace.points), "casters": len(trace.caster_points), "checks": checks}
+
+
 def verify_brdf_chunks(camera, model, env, hemisphere, chunk):
     renderer = render_fn_dict["neilf"]
     black = torch.zeros(3, device="cuda")
@@ -116,6 +138,7 @@ def fixture(args, payload, gpu):
     original = geometry()
     trace = TraceScene(original, payload["units_per_metre"], payload["ray_bias_m"], payload["ray_near_m"])
     shadows = trace_fixture(trace, payload["fixtures"], payload["expected_shadow_m"])
+    weather_box = trace_weather_box(original, payload)
 
     ident = hemisphere_for(original, payload, frozen_digest(original))
     hemisphere = populate(args.cache, original, ident, args.chunk, measure.guard, trace)
@@ -172,6 +195,7 @@ def fixture(args, payload, gpu):
                  sky_linear=image_tensor(sky_linear), alpha=image_tensor(edited["opacity"]))
     (args.output / "fixture-checks.json").write_text(json.dumps({
         "post_and_panel": shadows, "noncentral_projected_pixel": pixels.tolist(),
+        "weather_box": weather_box,
         "brdf_gradient_max": gradients, "max_direct_linear_increment": float(delta.max()),
         "chunked_brdf_max_abs_error": chunk_error,
         "same_stage_checkpoint": True, "geometry_sha256": ident["frozen_sha256"],

@@ -83,7 +83,7 @@ def save_checkpoint(path, model, env, stage, step, identity, remaining_cameras):
 
 
 def read_checkpoint(path):
-    state = torch.load(path, weights_only=True, map_location="cpu")
+    state = torch.load(path, weights_only=True, map_location="cpu", mmap=True)
     if state["schema"] != SCHEMA or state["stage"] not in {"geometry", "material"}:
         raise ValueError(f"Unsupported S2 checkpoint: {path}")
     if (state["env"] is None) != (state["stage"] == "geometry"):
@@ -180,6 +180,9 @@ class Measurement:
         self.device_peak = max(self.device_peak, self.gpu.used_bytes())
         if self.device_peak > 13 * GIB:
             raise RuntimeError(f"GPU usage {self.device_peak / GIB:.2f} GiB exceeds 13 GiB")
+        host_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+        if host_rss > 8 * GIB:
+            raise RuntimeError(f"Host peak RSS {host_rss / GIB:.2f} GiB exceeds 8 GiB")
 
     def finish(self, count, **extra):
         torch.cuda.synchronize()
