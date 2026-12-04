@@ -9,6 +9,7 @@ from .fixture import fixture
 from .qualification import probe
 from .render import bake, render_scene
 from .run_state import GpuLimits
+from .settings import DENSITY_DIAGNOSTIC_OVERRIDES
 from .visibility import validate_trace_scale
 
 
@@ -31,6 +32,7 @@ def main():
     training.add_argument("--resume", type=Path)
     training.add_argument("--expected-start-step", type=int)
     training.add_argument("--seed", type=int, default=42)
+    training.add_argument("--density-diagnostic", choices=tuple(DENSITY_DIAGNOSTIC_OVERRIDES))
     training.add_argument("--smoke", action="store_true")
     training.add_argument("--sunlight-gate", type=Path)
     baking = stages.add_parser("bake")

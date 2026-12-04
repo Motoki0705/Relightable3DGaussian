@@ -55,7 +55,7 @@ def fit(args, payload, gpu):
     split, extent = read_captures(payload["scene_root"], train_ids)
     captures = split["train"]
     material = args.stage == "material"
-    opt = options(args.stage)
+    opt = options(args.stage, args.density_diagnostic)
     identity = {
         "scene_sha256": payload["scene_sha256"], "train_ids": train_ids,
         "seed": args.seed, "optimization": vars(opt),
@@ -63,6 +63,8 @@ def fit(args, payload, gpu):
     }
     if not 0 < args.stop_after <= opt.iterations or args.save_every < 1:
         raise ValueError("Invalid training interval")
+    if args.density_diagnostic is not None and (args.stop_after > 6000 or args.seed != 42):
+        raise ValueError("The B00 density diagnostic uses seed 42 and at most 6,000 updates")
     if args.resume and args.initialize_from:
         raise ValueError("Choose a same-stage resume or a stage initialization")
     if bool(args.initialize_from) != (material and not args.resume):

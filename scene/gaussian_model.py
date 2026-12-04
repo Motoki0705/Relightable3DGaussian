@@ -783,13 +783,13 @@ class GaussianModel:
         # Extract points that satisfy the gradient condition
         padded_grad = torch.zeros((n_init_points), device="cuda")
         padded_grad[:grads.shape[0]] = grads.squeeze()
-        padded_grad_normal = torch.zeros((n_init_points), device="cuda")
-        padded_grad_normal[:grads_normal.shape[0]] = grads_normal.squeeze()
-        selected_pts_mask = torch.where(padded_grad >= grad_threshold, True, False)
-        selected_pts_mask_normal = torch.where(padded_grad_normal >= grad_normal_threshold, True, False)
-        print("densify_and_split_normal:", selected_pts_mask_normal.sum().item(), "/", self.get_xyz.shape[0])
-
-        selected_pts_mask = torch.logical_or(selected_pts_mask, selected_pts_mask_normal)
+        selected_pts_mask = padded_grad >= grad_threshold
+        if grad_normal_threshold is not None:
+            padded_grad_normal = torch.zeros((n_init_points), device="cuda")
+            padded_grad_normal[:grads_normal.shape[0]] = grads_normal.squeeze()
+            selected_pts_mask_normal = padded_grad_normal >= grad_normal_threshold
+            print("densify_and_split_normal:", selected_pts_mask_normal.sum().item(), "/", self.get_xyz.shape[0])
+            selected_pts_mask = torch.logical_or(selected_pts_mask, selected_pts_mask_normal)
         selected_pts_mask = torch.logical_and(
             selected_pts_mask, torch.max(self.get_scaling, dim=1).values > self.percent_dense * scene_extent)
         # print("densify_and_split:", selected_pts_mask.sum().item(), "/", self.get_xyz.shape[0])
@@ -832,10 +832,10 @@ class GaussianModel:
 
     def densify_and_clone(self, grads, grad_threshold, scene_extent, grads_normal, grad_normal_threshold):
         # Extract points that satisfy the gradient condition
-        selected_pts_mask = torch.where(torch.norm(grads, dim=-1) >= grad_threshold, True, False)
-        selected_pts_mask_normal = torch.where(torch.norm(grads_normal, dim=-1) >= grad_normal_threshold, True, False)
-        # print("densify_and_clone_normal:", selected_pts_mask_normal.sum().item(), "/", self.get_xyz.shape[0])
-        selected_pts_mask = torch.logical_or(selected_pts_mask, selected_pts_mask_normal)
+        selected_pts_mask = torch.norm(grads, dim=-1) >= grad_threshold
+        if grad_normal_threshold is not None:
+            selected_pts_mask_normal = torch.norm(grads_normal, dim=-1) >= grad_normal_threshold
+            selected_pts_mask = torch.logical_or(selected_pts_mask, selected_pts_mask_normal)
         selected_pts_mask = torch.logical_and(selected_pts_mask,
                                               torch.max(self.get_scaling,
                                                         dim=1).values <= self.percent_dense * scene_extent)
