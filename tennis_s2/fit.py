@@ -51,11 +51,16 @@ def update_density(model, result, opt, step, extent, measurement):
 
 
 def fit(args, payload, gpu):
+    if args.screen_gradients_only and (
+        args.stage != "geometry" or payload["profile"] != "production" or args.smoke or args.seed != 42
+    ):
+        raise ValueError("Screen-gradient-only fitting requires B00 production geometry with seed 42")
     train_ids = payload["train_ids"]
     split, extent = read_captures(payload["scene_root"], train_ids)
     captures = split["train"]
     material = args.stage == "material"
-    opt = options(args.stage, args.density_diagnostic)
+    density = "screen-only" if args.screen_gradients_only else args.density_diagnostic
+    opt = options(args.stage, density)
     identity = {
         "scene_sha256": payload["scene_sha256"], "train_ids": train_ids,
         "seed": args.seed, "optimization": vars(opt),
