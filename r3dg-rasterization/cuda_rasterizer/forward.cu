@@ -278,7 +278,8 @@ renderCUDA(
 	float* __restrict__ out_opacity,
 	float* __restrict__ out_depth,
 	float* __restrict__ out_feature,
-	float* __restrict__ out_weights
+	float* __restrict__ out_weights,
+	bool max_pixel_weight
 	)
 {
 	// Identify current tile and associated min/max pixel range.
@@ -371,7 +372,12 @@ renderCUDA(
             Opacity += weight;
 
 			T = test_T;
-			atomicAdd(&(out_weights[collected_id[j]]), weight);
+			if (max_pixel_weight) {
+                // Positive float weights have the same ordering as their unsigned bits.
+                atomicMax(reinterpret_cast<unsigned int*>(out_weights + collected_id[j]), __float_as_uint(weight));
+            } else {
+                atomicAdd(&(out_weights[collected_id[j]]), weight);
+            }
 
 			// Keep track of last range entry to update this
 			// pixel.
@@ -507,7 +513,7 @@ void FORWARD::render(
 	float* out_opacity,
 	float* out_depth,
 	float* out_feature,
-	float* out_weights
+	float* out_weights, bool max_pixel_weight
 	)
 {
 	renderCUDA<NUM_CHANNELS> << <grid, block >> > (
@@ -526,7 +532,7 @@ void FORWARD::render(
 		out_opacity,
 		out_depth,
 		out_feature,
-		out_weights);
+		out_weights, max_pixel_weight);
 }
 
 void FORWARD::preprocess(int P, int D, int M,

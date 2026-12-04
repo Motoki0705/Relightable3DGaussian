@@ -65,7 +65,7 @@ namespace FORWARD
 		float* out_opacity,
 		float* out_depth,
 		float* out_feature,
-		float* out_weights);
+		float* out_weights, bool max_pixel_weight);
 
 	void render_xyz(
         const dim3 grid, dim3 block,

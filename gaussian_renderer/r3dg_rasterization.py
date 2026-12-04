@@ -83,6 +83,9 @@ class _RasterizeGaussians(torch.autograd.Function):
             raster_settings.debug
         )
 
+        if raster_settings.max_pixel_weight:
+            args += (True,)
+
         # Invoke C++/CUDA rasterizer
         if raster_settings.debug:
             cpu_args = cpu_deep_copy_tuple(args)  # Copy them before they can be corrupted
@@ -187,6 +190,7 @@ class GaussianRasterizationSettings(NamedTuple):
     backward_geometry: bool
     computer_pseudo_normal: bool
     debug: bool
+    max_pixel_weight: bool = False
 
 
 class GaussianRasterizer(nn.Module):

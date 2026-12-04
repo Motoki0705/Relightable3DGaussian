@@ -116,4 +116,26 @@ trace_bvh_opacity(const torch::Tensor& nodes, const torch::Tensor& aabbs,
     return std::make_tuple(num_contributes, rendered_opacity);
 }
 
+torch::Tensor
+trace_bvh_first_hit(const torch::Tensor& nodes, const torch::Tensor& aabbs,
+                   const torch::Tensor& rays_o, const torch::Tensor& rays_d,
+                   const torch::Tensor& means3D, const torch::Tensor& covs3D,
+                   const torch::Tensor& opacities, const torch::Tensor& normals, float min_distance) {
+    auto shape = rays_o.sizes().slice(0, rays_o.dim() - 1);
+    auto hits = torch::full(shape, -1, rays_o.options().dtype(torch::kInt32));
+    if (hits.numel() > 0) {
+        trace_bvh_first_hit_cuda(hits.numel(),
+                                nodes.contiguous().data_ptr<int32_t>(),
+                                aabbs.contiguous().data_ptr<float>(),
+                                (float3*)rays_o.contiguous().data_ptr<float>(),
+                                (float3*)rays_d.contiguous().data_ptr<float>(),
+                                (float3*)means3D.contiguous().data_ptr<float>(),
+                                covs3D.contiguous().data_ptr<float>(),
+                                opacities.contiguous().data_ptr<float>(),
+                                (float3*)normals.contiguous().data_ptr<float>(),
+                                min_distance, hits.data_ptr<int32_t>());
+    }
+    return hits;
+}
+
 #endif //BVH_BVH_CU

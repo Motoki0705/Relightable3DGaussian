@@ -57,3 +57,14 @@ class RayTracer:
             "visibility": opa.unsqueeze(-1),
             "contribute": cotrib.unsqueeze(-1),
         }
+
+
+    @torch.no_grad()
+    def trace_first_hit(self, rays_o, rays_d, means3D, symm_inv, opacity, normals,
+                        *, origin_offset, min_distance):
+        if not all(math.isfinite(x) and x > 0 for x in (origin_offset, min_distance)):
+            raise ValueError("First-hit tracing requires positive ray distances")
+        return _C.trace_bvh_first_hit(
+            self.tree, self.aabb, rays_o + rays_d * origin_offset, rays_d,
+            means3D, symm_inv, opacity, normals, min_distance,
+        )

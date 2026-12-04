@@ -226,6 +226,7 @@ int CudaRasterizer::Rasterizer::forward(
 	float* out_normal,
 	float* out_surface_xyz,
 	float* out_weights,
+	bool max_pixel_weight,
     int* radii,
 	bool debug)
 {
@@ -346,7 +347,7 @@ int CudaRasterizer::Rasterizer::forward(
         out_opacity,
 		out_depth,
 		out_feature,
-		out_weights
+		out_weights, max_pixel_weight
 		), debug)
 
     if (computer_pseudo_normal){

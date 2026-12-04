@@ -58,6 +58,7 @@ namespace CudaRasterizer
 			float* out_normal,
 			float* out_surface_xyz,
 			float* out_weights,
+			bool max_pixel_weight,
             int* radii = nullptr,
 			bool debug = false);
 

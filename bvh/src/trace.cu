@@ -193,12 +193,13 @@ trace_bvh_cuda(int32_t num_rays, int32_t* nodes, float* aabbs,
 
 
 
-void trace_bvh_opacity_cuda(int32_t num_rays, int32_t* nodes, float* aabbs,
+template<bool FirstHit>
+void trace_opacity(int32_t num_rays, int32_t* nodes, float* aabbs,
                     float3* rays_o, float3* rays_d,
                     float3* means3D, float* covs3D,
                     float* opacities, float3* normals,
                     int32_t* num_contributes,
-                    float* rendered_opacity, float min_distance){
+                    float* rendered_opacity, float min_distance, int32_t* hits){
 //         cudaEvent_t start, stop;
 //         cudaEventCreate(&start);
 //         cudaEventCreate(&stop);
@@ -209,13 +210,15 @@ void trace_bvh_opacity_cuda(int32_t num_rays, int32_t* nodes, float* aabbs,
                      thrust::make_counting_iterator<int32_t>(0),
                      thrust::make_counting_iterator<int32_t>(num_rays),
                      [nodes, aabbs_internal, rays_o, rays_d, num_contributes,
-                     means3D, covs3D, opacities, normals, rendered_opacity, min_distance] __device__ (int32_t idx)
+                     means3D, covs3D, opacities, normals, rendered_opacity, min_distance, hits] __device__ (int32_t idx)
                      {
-                         IndexStack<int32_t> stack_device;
+                         IndexStack<int32_t, FirstHit ? 64 : 32> stack_device;
                          stack_device.push(0);
                          int32_t count = 0;
                          float3 ray_o=rays_o[idx],ray_d=rays_d[idx];
                          float ray_opacity = 1.0f;
+                         float closest_t = CUDART_INF_F;
+                         int32_t closest_id = -1;
                          while (!stack_device.empty()) {
                              int32_t node_id = stack_device.pop();
                              int32_t* node = nodes + node_id*5;
@@ -247,10 +250,18 @@ void trace_bvh_opacity_cuda(int32_t num_rays, int32_t* nodes, float* aabbs,
                                          if (power>0) continue;
                                          count += 1;
                                          float alpha = opacities[object_id2] * __expf(power);
-                                         ray_opacity *= 1-alpha;
-                                         if (ray_opacity<0.9) {
-                                            rendered_opacity[idx] = 0.0f;
-                                            return;
+                                         if constexpr (FirstHit) {
+                                             // The traversal order is based on AABB bounds. Find the nearest peak.
+                                             if (alpha > 0 && (t < closest_t || (t == closest_t && object_id2 < closest_id))) {
+                                                 closest_t = t;
+                                                 closest_id = object_id2;
+                                             }
+                                         } else {
+                                             ray_opacity *= 1-alpha;
+                                             if (ray_opacity<0.9) {
+                                                 rendered_opacity[idx] = 0.0f;
+                                                 return;
+                                             }
                                          }
                                     }
                                  }
@@ -275,8 +286,12 @@ void trace_bvh_opacity_cuda(int32_t num_rays, int32_t* nodes, float* aabbs,
                                  }
                              }
                          }
-                         num_contributes[idx] = count;
-                         rendered_opacity[idx] = ray_opacity;
+                         if constexpr (FirstHit) {
+                             hits[idx] = closest_id;
+                         } else {
+                             num_contributes[idx] = count;
+                             rendered_opacity[idx] = ray_opacity;
+                         }
                      });
 
 //     cudaEventRecord(stop);
@@ -284,4 +299,19 @@ void trace_bvh_opacity_cuda(int32_t num_rays, int32_t* nodes, float* aabbs,
 //     cudaEventElapsedTime(&milliseconds, start, stop);
 //     std::cout << "tracing time: " << milliseconds << " ms" << std::endl;
 //     cudaEventRecord(start);
+}
+
+void trace_bvh_opacity_cuda(int32_t num_rays, int32_t* nodes, float* aabbs,
+                           float3* rays_o, float3* rays_d, float3* means3D, float* covs3D,
+                           float* opacities, float3* normals, int32_t* contributes,
+                           float* visibility, float min_distance) {
+    trace_opacity<false>(num_rays, nodes, aabbs, rays_o, rays_d, means3D, covs3D, opacities,
+                         normals, contributes, visibility, min_distance, nullptr);
+}
+
+void trace_bvh_first_hit_cuda(int32_t num_rays, int32_t* nodes, float* aabbs,
+                             float3* rays_o, float3* rays_d, float3* means3D, float* covs3D,
+                             float* opacities, float3* normals, float min_distance, int32_t* hits) {
+    trace_opacity<true>(num_rays, nodes, aabbs, rays_o, rays_d, means3D, covs3D, opacities,
+                        normals, nullptr, nullptr, min_distance, hits);
 }

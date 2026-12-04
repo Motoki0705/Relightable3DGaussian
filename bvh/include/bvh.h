@@ -16,4 +16,9 @@ trace_bvh_opacity(const torch::Tensor& nodes, const torch::Tensor& aabbs,
           const torch::Tensor& rays_o, const torch::Tensor& rays_d,
           const torch::Tensor& means3D, const torch::Tensor& covs3D,
           const torch::Tensor& opacities, const torch::Tensor& normals, float min_distance);
+torch::Tensor
+trace_bvh_first_hit(const torch::Tensor& nodes, const torch::Tensor& aabbs,
+                   const torch::Tensor& rays_o, const torch::Tensor& rays_d,
+                   const torch::Tensor& means3D, const torch::Tensor& covs3D,
+                   const torch::Tensor& opacities, const torch::Tensor& normals, float min_distance);
 #endif //BVH_BVH_H

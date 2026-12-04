@@ -15,7 +15,7 @@ from .r3dg_rasterization import GaussianRasterizationSettings, GaussianRasterize
 
 
 def render_view(camera: Camera, pc: GaussianModel, pipe, bg_color: torch.Tensor, 
-                scaling_modifier, override_color, computer_pseudo_normal=True):
+                scaling_modifier, override_color, computer_pseudo_normal=True, *, max_pixel_weight=False):
     # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means
 
     screenspace_points = torch.zeros_like(pc.get_xyz, dtype=pc.get_xyz.dtype, requires_grad=True, device="cuda") + 0
@@ -44,7 +44,8 @@ def render_view(camera: Camera, pc: GaussianModel, pipe, bg_color: torch.Tensor,
         prefiltered=False,
         backward_geometry=True,
         computer_pseudo_normal=computer_pseudo_normal,
-        debug=pipe.debug
+        debug=pipe.debug,
+        max_pixel_weight=max_pixel_weight,
     )
 
     rasterizer = GaussianRasterizer(raster_settings=raster_settings)

@@ -57,7 +57,7 @@ RasterizeGaussiansCUDA(
 	const torch::Tensor& campos,
 	const bool prefiltered,
 	const bool computer_pseudo_normal,
-	const bool debug)
+	const bool debug, const bool max_pixel_weight)
 {
   if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
     AT_ERROR("means3D must have dimensions (num_points, 3)");
@@ -130,6 +130,7 @@ RasterizeGaussiansCUDA(
 		out_normal.contiguous().data_ptr<float>(),
 		out_surface_xyz.contiguous().data_ptr<float>(),
 		out_weights.contiguous().data_ptr<float>(),
+		max_pixel_weight,
 		radii.contiguous().data_ptr<int>(),
 		debug);
   }
