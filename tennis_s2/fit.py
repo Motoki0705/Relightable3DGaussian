@@ -1,37 +1,22 @@
 """Two training stages using the public R3DG losses and rasterizer."""
 
-from argparse import ArgumentParser
 import random
 import time
 
 import numpy as np
 import torch
 
-from arguments import OptimizationParams
 from gaussian_renderer import render_fn_dict
 from scene.gaussian_model import GaussianModel
 
 from .data import capture_camera, read_captures, seed_points
-from .run_state import (Measurement, checkpoint_path, digest, freeze_model, make_env, read_checkpoint,
+from .run_state import (Measurement, checkpoint_path, digest, freeze_model, make_env, publish_json, read_checkpoint,
                         restore_model, restore_rng, save_checkpoint, seed_rng)
+from .settings import STAGE_STEPS, options
 from .visibility import VisibilityCache, cache_key, frozen_digest, hemisphere_identity
 
 
-STAGE_STEPS = {"geometry": 30_000, "material": 10_000}
 HEMISPHERE_SAMPLES = 64
-
-
-def options(stage):
-    opt = OptimizationParams(ArgumentParser())
-    opt.iterations = STAGE_STEPS[stage]
-    if stage == "geometry":
-        opt.lambda_normal_render_depth = 0.01
-        opt.lambda_normal_smooth = 0.01
-    else:
-        opt.lambda_light = 0.0001
-        opt.lambda_base_color_smooth = 0.01
-        opt.lambda_roughness_smooth = 0.01
-    return opt
 
 
 class Pipeline:
@@ -48,7 +33,7 @@ def hemisphere_for(model, payload, digest):
                                if plan is not None else None)
 
 
-def update_density(model, result, opt, step, extent):
+def update_density(model, result, opt, step, extent, measurement):
     with torch.no_grad():
         if step >= opt.densify_until_iter:
             return
@@ -57,8 +42,10 @@ def update_density(model, result, opt, step, extent):
         model.max_radii2D[visible] = torch.maximum(model.max_radii2D[visible], result["radii"][visible])
         if step > opt.densify_from_iter and step % opt.densification_interval == 0:
             threshold = 20 if step > opt.opacity_reset_interval else None
+            measurement.record_density(step, "before", len(model.get_xyz))
             model.densify_and_prune(opt.densify_grad_threshold, 0.005, extent, threshold,
                                     opt.densify_grad_normal_threshold)
+            measurement.record_density(step, "after", len(model.get_xyz))
         if step % opt.opacity_reset_interval == 0:
             model.reset_opacity()
 
@@ -127,6 +114,12 @@ def fit(args, payload, gpu):
         raise ValueError("The stop step must follow the checkpoint")
     if args.expected_start_step is not None and first != args.expected_start_step:
         raise ValueError(f"Expected previous step {args.expected_start_step}, found {first}")
+    if not material:
+        publish_json(args.output / "geometry-settings.json", {
+            "identity": identity, "first_step": first + 1,
+            "stop_after": args.stop_after, "cameras_extent": extent,
+        })
+        measurement.record_density(first, "initial", len(model.get_xyz))
     background = torch.zeros(3, device="cuda")
     render = render_fn_dict["neilf" if material else "render"]
     pipeline = Pipeline()
@@ -151,7 +144,7 @@ def fit(args, payload, gpu):
             raise RuntimeError(f"Nonfinite {args.stage} loss at step {step}")
         loss.backward()
         if not material:
-            update_density(model, result, opt, step, extent)
+            update_density(model, result, opt, step, extent, measurement)
         model.step()
         if env is not None:
             env.step()
@@ -177,5 +170,6 @@ def fit(args, payload, gpu):
         steady_median_seconds_per_step=float(np.median(steady)), checkpoint=str(path),
         checkpoint_sha256=digest(path), input_checkpoint_sha256=digest(source) if source else None,
         point_cloud_sha256=digest(ply) if ply.is_file() else None,
+        cameras_extent=extent,
         split_counts={name: len(rows) for name, rows in split.items()}, train_views=len(train_ids),
     )

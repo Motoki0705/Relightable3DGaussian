@@ -177,12 +177,26 @@ class Measurement:
         self.guard()
 
     def guard(self):
-        self.device_peak = max(self.device_peak, self.gpu.used_bytes())
+        current = self.gpu.used_bytes()
+        self.device_peak = max(self.device_peak, current)
         if self.device_peak > 13 * GIB:
             raise RuntimeError(f"GPU usage {self.device_peak / GIB:.2f} GiB exceeds 13 GiB")
         host_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
         if host_rss > 8 * GIB:
             raise RuntimeError(f"Host peak RSS {host_rss / GIB:.2f} GiB exceeds 8 GiB")
+        return current
+
+    def record_density(self, step, event, count):
+        """Leave a pre-densification receipt even when a CUDA allocation fails."""
+        current = self.guard()
+        entry = {
+            "step": step, "event": event, "gaussians": count,
+            "device_used_bytes": current, "sampled_peak_device_bytes": self.device_peak,
+            "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
+            "peak_reserved_bytes": torch.cuda.max_memory_reserved(),
+        }
+        with (self.output / "densification.jsonl").open("a") as stream:
+            stream.write(json.dumps(entry) + "\n")
 
     def finish(self, count, **extra):
         torch.cuda.synchronize()
