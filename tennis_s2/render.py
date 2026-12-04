@@ -16,7 +16,7 @@ from utils.graphics_utils import srgb_to_rgb
 from .data import render_camera
 from .fit import Pipeline, STAGE_STEPS, hemisphere_for
 from .lighting import Sky, prepare_sun
-from .run_state import Measurement, digest, make_env, publish_json, read_checkpoint, restore_model
+from .run_state import Measurement, digest, ensure_sunlight_gate, make_env, publish_json, read_checkpoint, restore_model
 from .visibility import TraceScene, VisibilityCache, cache_key, populate
 
 
@@ -58,19 +58,15 @@ def bake(args, payload, gpu):
 def render_scene(args, payload, gpu):
     measure = Measurement(gpu, "render", args.output)
     checkpoint_sha = digest(args.checkpoint)
-    if payload["profile"] == "production":
-        if args.smoke or args.sunlight_gate is None:
-            raise ValueError("Production rendering requires a passed direct-sun qualification")
-        gate = json.loads(args.sunlight_gate.read_text())
-        if (gate["schema"] != "r3dg_direct_sun_v1" or gate["passed"] is not True
-                or gate["checkpoint_sha256"] != checkpoint_sha
-                or gate["receiver_plan_sha256"] != payload["receiver_plan_sha256"]):
-            raise ValueError("Production rendering requires a passed gate for this checkpoint and court")
+    if payload["profile"] == "production" and args.smoke:
+        raise ValueError("A smoke render requires a smoke request")
     state = read_checkpoint(args.checkpoint)
     if (state["stage"] != "material"
             or state["identity"]["scene_sha256"] != payload["scene_sha256"]
             or (not args.smoke and state["step"] != STAGE_STEPS["material"])):
         raise ValueError("Render requires the matching material checkpoint")
+    if payload["profile"] == "production":
+        ensure_sunlight_gate(args.sunlight_gate, payload, state["frozen_sha256"])
     model = restore_model(state)
     identity = hemisphere_for(model, payload, state["frozen_sha256"])
     if state["identity"]["hemisphere_key"] != cache_key(identity):

@@ -1,13 +1,18 @@
-"""Measure direct sunlight on the S1 court-plane and shadow probes."""
+"""Collect georeferenced direct-sun and captured-view evidence before material fitting."""
 
 import os
 
+import numpy as np
 import torch
 
+from bvh import RayTracer
+from gaussian_renderer.render import render_view
+
 from .court import court_matrix, interior_court_points, profile_distances, shadow_interval, transform_points
-from .fit import STAGE_STEPS, hemisphere_for
-from .run_state import Measurement, digest, publish_json, read_checkpoint, restore_model
-from .visibility import TraceScene, VisibilityCache, cache_key
+from .data import make_camera, read_captures
+from .fit import Pipeline, STAGE_STEPS, hemisphere_for, options
+from .run_state import Measurement, digest, publish_json, read_checkpoint, restore_model, seed_rng
+from .visibility import TraceScene, VisibilityCache
 
 
 def light_visibility(points, directions, weights, tracer, chunk, guard):
@@ -47,127 +52,164 @@ def net_and_post_profiles(plan, matrix, sun, disks, tracer, args, measure):
     }
 
 
-def sample_closed_ground(points, visibility):
-    indices = (visibility < 0.9).nonzero().flatten()
-    if len(indices) > 2048:
-        offsets = torch.arange(2048, device=indices.device) * len(indices) // 2048
-        indices = indices[offsets]
-    return points[indices]
+def first_hits(points, direction, tracer, chunk, guard):
+    hits = []
+    for part in points.split(chunk):
+        guard()
+        hits.append(tracer.tracer.trace_first_hit(
+            part, direction.expand_as(part), tracer.caster_points, tracer.inverse_cov,
+            tracer.opacity, tracer.caster_normals, origin_offset=tracer.bias,
+            min_distance=tracer.near,
+        ))
+    return torch.cat(hits)
 
 
-def blocker_groups(model, plan, matrix, tracer, failed, args, payload, measure):
-    """Re-trace closed receivers by height to locate independently blocking strata."""
-    metric = transform_points(model.get_xyz, torch.linalg.inv(matrix))
-    height = metric[:, 2]
-    uncertainty = plan["ground_alignment_q95_m"]
-    post_height = plan["net"]["post_height_m"] + uncertainty
-    upper_half = plan["weather_box"]["maximum_m"][2] / 2
-    masks = (
-        ("near_floor", height <= uncertainty),
-        ("through_post_height", (height > uncertainty) & (height <= post_height)),
-        ("above_posts", (height > post_height) & (height <= upper_half)),
-        ("upper_weather_box", height > upper_half),
-    )
-    common = (payload["units_per_metre"], payload["ray_bias_m"], payload["ray_near_m"])
-    sigma = model.get_scaling.amax(-1) / common[0]
-    alpha = model.get_opacity[:, 0]
-    stats = {}
-    for label, mask in masks:
-        inside = tracer.caster_mask & mask
-        if not inside.any():
-            stats[label] = {"casters": 0}
-            continue
-        sub = TraceScene(model, *common, plan, diagnostic_mask=mask)
-        measure.guard()
-        stats[label] = {
-            "casters": len(sub.caster_points),
-            "centre_x_m": distribution(metric[inside, 0].float()),
-            "centre_y_m": distribution(metric[inside, 1].float()),
-            "centre_height_m": distribution(height[inside].float()),
-            "sigma_max_m": distribution(sigma[inside]),
-            "opacity": distribution(alpha[inside]),
-            "closed_ground_probes": {
-                light_id: {
-                    "count": len(points),
-                    "fraction_still_below_0_9": float(
-                        (light_visibility(points, *disks, sub, args.chunk, measure.guard) < 0.9).float().mean()
-                    ),
-                }
-                for light_id, (points, disks) in failed.items()
-            },
-        }
-        del sub
-    return stats
+def capture_evidence(model, ids, scene_root, train_ids, guard):
+    if not len(ids):
+        return model.get_xyz.new_zeros(0), ids.new_zeros(0)
+    split, _ = read_captures(scene_root, train_ids)
+    background = model.get_xyz.new_zeros(3)
+    maximum = background.new_zeros(len(ids))
+    best_view = ids.new_full((len(ids),), -1)
+    pipe = Pipeline()
+    for index, capture_id in enumerate(train_ids):
+        guard()
+        info = split["train"][capture_id]
+        intrinsic = [[info.fx, 0, info.cx], [0, info.fy, info.cy], [0, 0, 1]]
+        camera = make_camera(info.width, info.height, intrinsic, info.R.T, info.T, capture_id, info.uid)
+        image = render_view(camera, model, pipe, background, 1.0, None,
+                            computer_pseudo_normal=False, max_pixel_weight=True)
+        weights = image["weights"][ids, 0]
+        best_view = torch.where(weights > maximum, index, best_view)
+        maximum = torch.maximum(weights, maximum)
+        del image, camera
+    return maximum, best_view
+
+
+@torch.no_grad()
+def verify_observation_kernels():
+    # The back Gaussian has the wider bounding box. The first hit is by ray depth,
+    # regardless of BVH ordering. The near-plane Gaussian and the missed ray test -1.
+    points = torch.tensor([[0, 0, 2], [0, 0, 1], [0, 0, 0.008]], dtype=torch.float32, device="cuda")
+    scales = points.new_tensor([[0.04, 0.04, 0.5], [0.04, 0.04, 0.02], [0.04, 0.04, 0.001]])
+    rotations = points.new_zeros((3, 4))
+    rotations[:, 0] = 1
+    covariance = points.new_zeros((3, 6))
+    covariance[:, [0, 3, 5]] = scales.reciprocal().square()
+    normals = points.new_tensor([[0, 0, -1]]).expand_as(points).contiguous()
+    opacity = points.new_full((3,), 0.6)
+    origins = points.new_tensor([[0.01, 0.01, 0], [0.5, 0.5, 0]])
+    directions = points.new_tensor([[0, 0, 1]]).expand_as(origins).contiguous()
+    raytracer = RayTracer(points, scales, rotations)
+    hit = raytracer.trace_first_hit(origins, directions, points, covariance, opacity, normals,
+                                    origin_offset=0.005, min_distance=0.005)
+    if hit.tolist() != [1, -1]:
+        raise RuntimeError(f"Unexpected analytic first hits: {hit.tolist()}")
+
+    # Compare both raster modes on the existing court fixture and camera.
+    from .fixture import geometry
+    seed_rng(42)
+    model = geometry()
+    state = make_camera(96, 74, [[101, 0, 46.25], [0, 94, 35.75], [0, 0, 1]],
+                        np.diag([1, -1, -1]), [0, 0, 5], "observation-fixture")
+    inputs = (state, model, Pipeline(), points.new_zeros(3), 1.0, None)
+    total = render_view(*inputs, computer_pseudo_normal=False)
+    peak = render_view(*inputs, computer_pseudo_normal=False, max_pixel_weight=True)
+    torch.testing.assert_close(total["render"], peak["render"], atol=0, rtol=0)
+    weights = peak["weights"]
+    if (not ((weights >= 0) & (weights <= 1)).all() or not (weights > 0).any()
+            or (weights > total["weights"] + 1e-5).any() or not (total["weights"] > 1).any()):
+        raise RuntimeError("The diagnostic renderer must return per-pixel maxima")
+    return {"first_hits": hit.tolist(), "rgb_exact": True, "max_pixel_weight": float(weights.max())}
 
 
 @torch.no_grad()
 def probe(args, payload, gpu):
     if payload["profile"] != "production":
-        raise ValueError("The direct-sun qualification requires the production B00 request")
-    measure = Measurement(gpu, "direct-sun", args.output)
+        raise ValueError("The direct-sun measurements require the production B00 request")
+    measure = Measurement(gpu, "direct-sun-trace", args.output)
+    native_fixture = verify_observation_kernels()
     state = read_checkpoint(args.checkpoint)
-    if (state["stage"] != "material" or state["step"] != STAGE_STEPS["material"]
+    if (state["stage"] != "geometry" or state["step"] != STAGE_STEPS["geometry"]
             or state["identity"]["scene_sha256"] != payload["scene_sha256"]
-            or state["identity"]["train_ids"] != payload["train_ids"]):
-        raise ValueError("Direct-sun qualification requires the completed matching material checkpoint")
+            or state["identity"]["train_ids"] != payload["train_ids"]
+            or state["identity"]["optimization"] != vars(options("geometry"))):
+        raise ValueError("Direct-sun measurement requires the completed matching geometry checkpoint")
     model = restore_model(state)
     frozen = state["frozen_sha256"]
     identity = hemisphere_for(model, payload, frozen)
-    if state["identity"]["hemisphere_key"] != cache_key(identity):
-        raise ValueError("Direct-sun qualification and material visibility identities differ")
     del state
     VisibilityCache(args.cache, identity)
     plan = payload["receiver_plan"]
-    tracer = TraceScene(model, identity["units_per_metre"], identity["bias_m"], identity["near_m"],
-                        identity["caster_plan"])
+    tracer = TraceScene(model, identity["units_per_metre"], identity["bias_m"], identity["near_m"], plan)
+    caster_ids = tracer.caster_mask.nonzero().flatten()
+    if tracer.tracer is None:
+        raise ValueError("The weather box contains no B00 caster centres")
     matrix = court_matrix(plan, tracer.points)
-    selected = {row["light_id"]: row for row in payload["render"]
-                if row["camera"]["base_sample_id"] in payload["direct_sun_ids"]}
-    angle_pairs = {(row["light"]["azimuth_deg"], row["light"]["elevation_deg"]) for row in selected.values()}
+    inverse = torch.linalg.inv(matrix)
+    selected = [row for row in payload["render"] if row["camera"]["base_sample_id"] in payload["direct_sun_ids"]]
+    angle_pairs = {(row["light"]["azimuth_deg"], row["light"]["elevation_deg"]) for row in selected}
     if len(selected) != 8 or angle_pairs != {(a, e) for a in (0, 90, 180, 270) for e in (45, 75)}:
-        raise ValueError("Direct-sun qualification needs the eight fixed light assignments")
-    results, failed = {}, {}
-    for light_id, row in selected.items():
-        light = row["light"]
-        sun = matrix.new_tensor(light["direction_to_sun_in_court"], dtype=torch.float32)
-        directions = matrix.new_tensor(light["disk_samples"]["directions_in_nht_scene"], dtype=torch.float32)
+        raise ValueError("Direct-sun measurement needs the eight fixed light assignments")
+
+    traces = {}
+    lights = []
+    for index, row in enumerate(selected):
+        light_id, light = row["light_id"], row["light"]
+        sun = tracer.points.new_tensor(light["direction_to_sun_in_court"])
+        center = tracer.points.new_tensor(light["direction_to_sun_in_nht_scene"])
+        directions = tracer.points.new_tensor(light["disk_samples"]["directions_in_nht_scene"])
         weights = directions.new_tensor(light["disk_samples"]["weights_sr"])
         if (directions.shape != (16, 3) or weights.shape != (16,) or not (weights > 0).all()
-                or not torch.allclose(directions.norm(dim=-1), directions.new_ones(16), atol=2e-6, rtol=0)):
-            raise ValueError(f"Invalid shared solar disk quadrature for {light_id}")
-        disks = (directions, weights / weights.sum())
+                or not torch.allclose(directions.norm(dim=-1), directions.new_ones(16), atol=2e-6, rtol=0)
+                or not torch.allclose(center.norm(), center.new_ones(()), atol=2e-6, rtol=0)):
+            raise ValueError(f"Invalid solar directions or disk quadrature for {light_id}")
+        disks = directions, weights / weights.sum()
         interior = interior_court_points(plan, matrix, sun)
-        visibility = light_visibility(interior, *disks, tracer, args.chunk, measure.guard)
-        ground = distribution(visibility)
+        vis = light_visibility(interior, *disks, tracer, args.chunk, measure.guard)
+        blocked = (vis < 0.5).nonzero().flatten()
+        full_hits = caster_ids.new_full((len(interior),), -1)
+        if len(blocked):
+            hits = first_hits(interior[blocked], center, tracer, args.chunk, measure.guard)
+            attributed = hits >= 0
+            full_hits[blocked[attributed]] = caster_ids[hits[attributed].long()]
+        traces[f"visibility_{index}"] = vis.cpu().numpy()
+        traces[f"first_hit_{index}"] = full_hits.cpu().numpy()
+        traces[f"floor_xy_m_{index}"] = transform_points(interior, inverse)[:, :2].float().cpu().numpy()
         profiles, shadows = net_and_post_profiles(plan, matrix, sun, disks, tracer, args, measure)
-        perpendicular = light["azimuth_deg"] in (90, 270)
-        ground_passed = ground["p50"] >= 0.9
-        passed = ground_passed and (not perpendicular or all(shadows.values()))
-        if not passed:
-            closed = sample_closed_ground(interior, visibility)
-            if len(closed):
-                failed[light_id] = (closed, disks)
-        results[light_id] = {
-            "base_sample_id": row["camera"]["base_sample_id"],
-            "interior_visibility": ground,
-            "fraction_interior_visibility_ge_0_9": float((visibility >= 0.9).float().mean()),
-            "ground_passed": ground_passed, "shadow_gate_applied": perpendicular,
-            "shadow_checks": shadows, "profiles": profiles, "passed": passed,
-        }
-        print(f"{light_id}: floor p50={ground['p50']:.5f}, shadows={shadows}, passed={passed}", flush=True)
+        lights.append({
+            "light_id": light_id, "base_sample_id": row["camera"]["base_sample_id"],
+            "azimuth_deg": light["azimuth_deg"], "elevation_deg": light["elevation_deg"],
+            "interior_visibility": distribution(vis), "shadow_checks": shadows, "profiles": profiles,
+        })
+        print(f"{light_id}: {len(blocked)} blocked / {len(interior)} receivers", flush=True)
 
-    passed = all(r["passed"] for r in results.values())
-    decision = {
-        "schema": "r3dg_direct_sun_v1", "passed": passed,
-        "request_sha256": digest(args.request), "checkpoint_sha256": digest(args.checkpoint),
-        "receiver_plan_sha256": payload["receiver_plan_sha256"], "frozen_sha256": frozen,
-        "fork_commit": os.environ["S2_FORK_COMMIT"], "gaussians": len(tracer.points),
-        "caster_gaussians": len(tracer.caster_points), "lights": results,
-        "height_group_diagnostics": (
-            {} if passed else blocker_groups(model, plan, matrix, tracer, failed, args, payload, measure)
-        ),
-    }
-    path = args.output / "direct-sun.json"
-    publish_json(path, decision)
-    measure.finish(len(tracer.points), caster_gaussians=len(tracer.caster_points),
-                   gate_sha256=digest(path), passed=decision["passed"])
+    observed = np.unique(np.concatenate([traces[f"first_hit_{i}"] for i in range(len(lights))]))
+    observed = observed[observed >= 0]
+    ids = torch.as_tensor(observed, device=model.get_xyz.device)
+    caster_count = len(caster_ids)
+    del tracer, caster_ids
+    maximum, view_index = capture_evidence(model, ids, payload["scene_root"], payload["train_ids"], measure.guard)
+    traces.update(
+        gaussian_id=observed,
+        center_m=transform_points(model.get_xyz[ids], inverse).cpu().numpy(),
+        opacity=model.get_opacity[ids, 0].cpu().numpy(),
+        sigma_max_m=(model.get_scaling[ids].amax(-1) / payload["units_per_metre"]).cpu().numpy(),
+        max_pixel_weight=maximum.cpu().numpy(),
+        max_capture_index=view_index.cpu().numpy(),
+    )
+    path = args.output / "direct-sun-trace.npz"
+    temp = args.output / ".direct-sun-trace.npz"
+    np.savez_compressed(temp, **traces)
+    temp.replace(path)
+    receipt = args.output / "direct-sun-trace.json"
+    publish_json(receipt, {
+        "schema": "r3dg_direct_sun_trace_v2",
+        "trace_sha256": digest(path), "request_sha256": digest(args.request),
+        "checkpoint_sha256": digest(args.checkpoint), "frozen_sha256": frozen,
+        "receiver_plan_sha256": payload["receiver_plan_sha256"], "fork_commit": os.environ["S2_FORK_COMMIT"],
+        "gaussians": len(model.get_xyz), "caster_gaussians": caster_count,
+        "capture_ids": payload["train_ids"], "native_fixture": native_fixture, "lights": lights,
+    })
+    measure.finish(len(model.get_xyz), caster_gaussians=caster_count,
+                   trace_sha256=digest(path), receipt_sha256=digest(receipt))

@@ -134,6 +134,18 @@ def make_env(opt, state=None, train=False):
     return env
 
 
+def ensure_sunlight_gate(path, payload, frozen_sha256):
+    if path is None:
+        raise ValueError("Production material fitting and rendering require a direct-sun v2 receipt")
+    gate = json.loads(path.read_text())
+    if (gate["schema"] != "r3dg_direct_sun_v2" or gate["passed"] is not True
+            or gate["frozen_sha256"] != frozen_sha256
+            or any(gate[field] != payload[field] for field in (
+                "receiver_plan_sha256", "scene_sha256", "lighting_sha256", "view_sha256",
+            ))):
+        raise ValueError("Direct-sun qualification does not match the evaluated geometry and lighting")
+
+
 def nvidia_used_mib():
     sample = subprocess.run(
         ["nvidia-smi", "-i", "0", "--query-gpu=memory.used",
@@ -144,7 +156,7 @@ def nvidia_used_mib():
 
 
 class GpuLimits:
-    def __init__(self):
+    def __init__(self, device_limit_gib=13, host_rss_limit_gib=8):
         if torch.cuda.device_count() != 1:
             raise RuntimeError("S2 measurement requires one visible CUDA device")
         torch.backends.cuda.matmul.allow_tf32 = False
@@ -152,9 +164,11 @@ class GpuLimits:
         free, total = torch.cuda.mem_get_info()
         start_used = max(total - free, nvidia_used_mib() * 1024**2)
         # Native Thrust temporary storage sits outside PyTorch's allocator.
-        budget = min(13 * GIB, total) - start_used - int(1.25 * GIB)
+        self.device_limit_bytes = min(device_limit_gib * GIB, total)
+        self.host_limit_bytes = host_rss_limit_gib * GIB
+        budget = self.device_limit_bytes - start_used - int(1.25 * GIB)
         if budget <= 0:
-            raise RuntimeError("No VRAM headroom for S2 within the 13 GiB limit")
+            raise RuntimeError(f"No VRAM headroom within the {device_limit_gib} GiB limit")
         torch.cuda.set_per_process_memory_fraction(budget / total)
 
     @staticmethod
@@ -179,11 +193,13 @@ class Measurement:
     def guard(self):
         current = self.gpu.used_bytes()
         self.device_peak = max(self.device_peak, current)
-        if self.device_peak > 13 * GIB:
-            raise RuntimeError(f"GPU usage {self.device_peak / GIB:.2f} GiB exceeds 13 GiB")
+        if self.device_peak > self.gpu.device_limit_bytes:
+            raise RuntimeError(
+                f"GPU usage {self.device_peak / GIB:.2f} GiB exceeds {self.gpu.device_limit_bytes / GIB:.2f} GiB"
+            )
         host_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
-        if host_rss > 8 * GIB:
-            raise RuntimeError(f"Host peak RSS {host_rss / GIB:.2f} GiB exceeds 8 GiB")
+        if host_rss > self.gpu.host_limit_bytes:
+            raise RuntimeError(f"Host peak RSS {host_rss / GIB:.2f} GiB exceeds {self.gpu.host_limit_bytes / GIB:.2f} GiB")
         return current
 
     def record_density(self, step, event, count):
@@ -202,8 +218,8 @@ class Measurement:
         torch.cuda.synchronize()
         self.guard()
         smi_final = nvidia_used_mib()
-        if max(self.smi_start, smi_final) > 13 * 1024:
-            raise RuntimeError("nvidia-smi total usage exceeds 13 GiB")
+        if max(self.smi_start, smi_final) * 1024**2 > self.gpu.device_limit_bytes:
+            raise RuntimeError("nvidia-smi total usage exceeds the device limit")
         self.output.mkdir(parents=True, exist_ok=True)
         result = {
             "stage": self.stage,

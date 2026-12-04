@@ -10,7 +10,7 @@ from gaussian_renderer import render_fn_dict
 from scene.gaussian_model import GaussianModel
 
 from .data import capture_camera, read_captures, seed_points
-from .run_state import (Measurement, checkpoint_path, digest, freeze_model, make_env, publish_json, read_checkpoint,
+from .run_state import (Measurement, checkpoint_path, digest, ensure_sunlight_gate, freeze_model, make_env, publish_json, read_checkpoint,
                         restore_model, restore_rng, save_checkpoint, seed_rng)
 from .settings import STAGE_STEPS, options
 from .visibility import VisibilityCache, cache_key, frozen_digest, hemisphere_identity
@@ -74,6 +74,8 @@ def fit(args, payload, gpu):
     if state is not None:
         if state["identity"]["scene_sha256"] != identity["scene_sha256"]:
             raise ValueError("Checkpoint and capture scene differ")
+        if material and payload["profile"] == "production" and not args.smoke:
+            ensure_sunlight_gate(args.sunlight_gate, payload, state["frozen_sha256"])
         if args.resume and state["stage"] != args.stage:
             raise ValueError("Cannot resume a different stage")
         if args.initialize_from and (state["stage"] != "geometry" or

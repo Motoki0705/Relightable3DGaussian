@@ -18,6 +18,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--chunk", type=int, default=8192)
+    parser.add_argument("--gpu-limit-gib", type=int, default=13)
+    parser.add_argument("--host-rss-limit-gib", type=int, default=8)
     stages = parser.add_subparsers(dest="command", required=True)
     stages.add_parser("fixture").set_defaults(execute=fixture)
     training = stages.add_parser("fit")
@@ -30,6 +32,7 @@ def main():
     training.add_argument("--expected-start-step", type=int)
     training.add_argument("--seed", type=int, default=42)
     training.add_argument("--smoke", action="store_true")
+    training.add_argument("--sunlight-gate", type=Path)
     baking = stages.add_parser("bake")
     baking.set_defaults(execute=bake)
     baking.add_argument("--checkpoint", type=Path, required=True)
@@ -57,7 +60,9 @@ def main():
         if args.output.resolve().is_relative_to(payload["scene_root"].resolve()):
             parser.error("The frozen COLMAP input is read-only")
     args.output.mkdir(parents=True, exist_ok=True)
-    args.execute(args, payload, GpuLimits())
+    if min(args.gpu_limit_gib, args.host_rss_limit_gib) <= 0:
+        parser.error("GPU and host memory limits must be positive")
+    args.execute(args, payload, GpuLimits(args.gpu_limit_gib, args.host_rss_limit_gib))
 
 
 if __name__ == "__main__":
